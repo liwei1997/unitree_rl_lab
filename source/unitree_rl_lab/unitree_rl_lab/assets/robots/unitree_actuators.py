@@ -3,7 +3,11 @@ from __future__ import annotations
 import torch
 from dataclasses import MISSING
 
-from isaaclab.actuators import DelayedPDActuator, DelayedPDActuatorCfg
+from isaaclab.actuators import (
+    DelayedPDActuator,
+    DelayedPDActuatorCfg,
+    resolve_joint_parameter,
+)
 from isaaclab.utils import configclass
 from isaaclab.utils.types import ArticulationActions
 
@@ -41,29 +45,62 @@ class UnitreeActuator(DelayedPDActuator):
         armature = J2 + J1 * i2 ^ 2 + Jr * (i1 * i2) ^ 2
     """
 
-    def __init__(self, cfg: UnitreeActuatorCfg, *args, **kwargs):
-        super().__init__(cfg, *args, **kwargs)
+    def __init__(
+        self,
+        cfg: UnitreeActuatorCfg,
+        joint_names: list[str],
+        joint_ids: slice | torch.Tensor,
+        num_envs: int,
+        device: str,
+        **kwargs,
+    ):
+        super().__init__(
+            cfg,
+            joint_names,
+            joint_ids,
+            num_envs,
+            device,
+            **kwargs,
+        )
 
-        self._joint_vel = torch.zeros_like(self.computed_effort)
-        self._effort_y1 = self._parse_joint_parameter(cfg.Y1, 1e9)
-        self._effort_y2 = self._parse_joint_parameter(cfg.Y2, cfg.Y1)
-        self._velocity_x1 = self._parse_joint_parameter(cfg.X1, 1e9)
-        self._velocity_x2 = self._parse_joint_parameter(cfg.X2, 1e9)
-        self._friction_static = self._parse_joint_parameter(cfg.Fs, 0.0)
-        self._friction_dynamic = self._parse_joint_parameter(cfg.Fd, 0.0)
-        self._activation_vel = self._parse_joint_parameter(cfg.Va, 0.01)
+        self._effort_y1 = resolve_joint_parameter(
+            cfg.Y1, 1e9, joint_names, num_envs, device
+        )
+        self._effort_y2 = resolve_joint_parameter(
+            cfg.Y2, cfg.Y1, joint_names, num_envs, device
+        )
+        self._velocity_x1 = resolve_joint_parameter(
+            cfg.X1, 1e9, joint_names, num_envs, device
+        )
+        self._velocity_x2 = resolve_joint_parameter(
+            cfg.X2, 1e9, joint_names, num_envs, device
+        )
+        self._friction_static = resolve_joint_parameter(
+            cfg.Fs, 0.0, joint_names, num_envs, device
+        )
+        self._friction_dynamic = resolve_joint_parameter(
+            cfg.Fd, 0.0, joint_names, num_envs, device
+        )
+        self._activation_vel = resolve_joint_parameter(
+            cfg.Va, 0.01, joint_names, num_envs, device
+        )
 
     def compute(
-        self, control_action: ArticulationActions, joint_pos: torch.Tensor, joint_vel: torch.Tensor
+        self,
+        control_action: ArticulationActions,
+        joint_pos: torch.Tensor,
+        joint_vel: torch.Tensor,
     ) -> ArticulationActions:
-        # save current joint vel
-        self._joint_vel[:] = joint_vel
         # calculate the desired joint torques
-        control_action = super().compute(control_action, joint_pos, joint_vel)
+        control_action = super().compute(
+            control_action, joint_pos, joint_vel
+        )
 
         # apply friction model on the torque
         self.applied_effort -= (
-            self._friction_static * torch.tanh(joint_vel / self._activation_vel) + self._friction_dynamic * joint_vel
+            self._friction_static
+            * torch.tanh(joint_vel / self._activation_vel)
+            + self._friction_dynamic * joint_vel
         )
 
         control_action.joint_positions = None
@@ -72,19 +109,43 @@ class UnitreeActuator(DelayedPDActuator):
 
         return control_action
 
-    def _clip_effort(self, effort: torch.Tensor) -> torch.Tensor:
+    def _clip_effort(
+        self,
+        effort: torch.Tensor,
+        joint_vel: torch.Tensor,
+    ) -> torch.Tensor:
         # check if the effort is the same direction as the joint velocity
-        same_direction = (self._joint_vel * effort) > 0
-        max_effort = torch.where(same_direction, self._effort_y1, self._effort_y2)
+        same_direction = (joint_vel * effort) > 0
+
+        max_effort = torch.where(
+            same_direction,
+            self._effort_y1,
+            self._effort_y2,
+        )
+
         # check if the joint velocity is less than the max speed at full torque
         max_effort = torch.where(
-            self._joint_vel.abs() < self._velocity_x1, max_effort, self._compute_effort_limit(max_effort)
+            joint_vel.abs() < self._velocity_x1,
+            max_effort,
+            self._compute_effort_limit(max_effort, joint_vel),
         )
+
         return torch.clip(effort, -max_effort, max_effort)
 
-    def _compute_effort_limit(self, max_effort):
-        k = -max_effort / (self._velocity_x2 - self._velocity_x1)
-        limit = k * (self._joint_vel.abs() - self._velocity_x1) + max_effort
+    def _compute_effort_limit(
+        self,
+        max_effort: torch.Tensor,
+        joint_vel: torch.Tensor,
+    ) -> torch.Tensor:
+        k = -max_effort / (
+            self._velocity_x2 - self._velocity_x1
+        )
+
+        limit = (
+            k * (joint_vel.abs() - self._velocity_x1)
+            + max_effort
+        )
+
         return limit.clip(min=0.0)
 
 
