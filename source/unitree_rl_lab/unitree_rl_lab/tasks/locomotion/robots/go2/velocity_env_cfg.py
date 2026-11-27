@@ -521,13 +521,12 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
                         )
 
 
-@configclass
-class RobotPlayEnvCfg(RobotEnvCfg):
-    def __post_init__(self):
-        super().__post_init__()
+    def play_mode(self):
+        """Play-mode overrides invoked by resolve_task_config(play_mode=True) in Isaac Lab 3.0."""
         self.scene.num_envs = 32
-        self.scene.terrain.terrain_generator.num_rows = 2
-        self.scene.terrain.terrain_generator.num_cols = 1
+        if self.scene.terrain.terrain_generator is not None:
+            self.scene.terrain.terrain_generator.num_rows = 2
+            self.scene.terrain.terrain_generator.num_cols = 1
         self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges
 
 
@@ -543,9 +542,3 @@ class RobotFlatEnvCfg(RobotEnvCfg):
         self.curriculum.terrain_levels = None
 
 
-@configclass
-class RobotFlatPlayEnvCfg(RobotFlatEnvCfg):
-    def __post_init__(self):
-        super().__post_init__()
-        self.scene.num_envs = 32
-        self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges

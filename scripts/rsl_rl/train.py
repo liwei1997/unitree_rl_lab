@@ -3,14 +3,21 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Script to train RL agent with RSL-RL."""
+"""Script to train RL agent with RSL-RL (Isaac Lab 3.0 launch lifecycle)."""
 
 """Launch Isaac Sim Simulator first."""
 
-
-import gymnasium as gym
 import pathlib
 import sys
+
+# Warp captures ``enable_backward`` when a module is created, which happens at
+# import time, so it has to be set before importing anything that defines Warp
+# kernels (same as the official Isaac Lab 3.0 entrypoints).
+import warp as wp
+
+wp.config.enable_backward = False
+
+import gymnasium as gym
 
 sys.path.insert(0, f"{pathlib.Path(__file__).parent.parent}")
 from list_envs import import_packages  # noqa: F401
@@ -26,7 +33,7 @@ import argparse
 
 import argcomplete
 
-from isaaclab.app import AppLauncher
+from isaaclab.app import add_launcher_args, launch_simulation
 
 # local imports
 import cli_args  # isort: skip
@@ -43,28 +50,26 @@ parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy 
 parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
+parser.add_argument(
+    "--physics",
+    type=str,
+    choices=["physx", "isaacsim_physx", "newton_mjwarp", "newton_vbd", "ovphysx"],
+    default=None,
+    help="Physics backend override. Default: use the preset defined in the environment config (physx).",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
-# append AppLauncher cli args
-AppLauncher.add_app_launcher_args(parser)
+# append Isaac Lab 3.0 launcher cli args
+add_launcher_args(parser)
 argcomplete.autocomplete(parser)
 args_cli, hydra_args = parser.parse_known_args()
-
-# always enable cameras to record video
-if args_cli.video:
-    args_cli.enable_cameras = True
 
 # clear out sys.argv for Hydra
 sys.argv = [sys.argv[0]] + hydra_args
 
-# launch omniverse app
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
-
 """Check for minimum supported RSL-RL version."""
 
 import importlib.metadata as metadata
-import platform
 
 from packaging import version
 
@@ -72,14 +77,10 @@ from packaging import version
 RSL_RL_VERSION = "2.3.1"
 installed_version = metadata.version("rsl-rl-lib")
 if args_cli.distributed and version.parse(installed_version) < version.parse(RSL_RL_VERSION):
-    if platform.system() == "Windows":
-        cmd = [r".\isaaclab.bat", "-p", "-m", "pip", "install", f"rsl-rl-lib=={RSL_RL_VERSION}"]
-    else:
-        cmd = ["./isaaclab.sh", "-p", "-m", "pip", "install", f"rsl-rl-lib=={RSL_RL_VERSION}"]
     print(
         f"Please install the correct version of RSL-RL.\nExisting version is: '{installed_version}'"
         f" and required version is: '{RSL_RL_VERSION}'.\nTo install the correct version, run:"
-        f"\n\n\t{' '.join(cmd)}\n"
+        f"\n\n\tuv pip install rsl-rl-lib=={RSL_RL_VERSION}\n"
     )
     exit(1)
 
@@ -92,7 +93,7 @@ import shutil
 import torch
 from datetime import datetime
 
-from rsl_rl.runners import OnPolicyRunner  # TODO: Consider printing the experiment name in the terminal.
+from rsl_rl.runners import OnPolicyRunner
 
 import isaaclab_tasks  # noqa: F401
 from isaaclab.envs import (
@@ -102,14 +103,13 @@ from isaaclab.envs import (
     ManagerBasedRLEnvCfg,
     multi_agent_to_single_agent,
 )
-from isaaclab.utils.dict import print_dict
 from isaaclab.utils.io import dump_yaml
+from isaaclab_rl.entrypoints.common import apply_video_recording, pre_launch_video_config
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import resolve_task_config
 
 import unitree_rl_lab.tasks  # noqa: F401
-from unitree_rl_lab.utils.export_deploy_cfg import export_deploy_cfg
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -118,7 +118,19 @@ torch.backends.cudnn.benchmark = False
 
 
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
-    """Train with RSL-RL agent."""
+    """Train with RSL-RL agent.
+
+    Must run inside ``launch_simulation(env_cfg, args_cli)``: the launcher has already
+    resolved ``env_cfg.sim.device`` (including ``--device`` / ``--distributed``).
+    """
+
+    # Video recording: the Kit visualizer lazily imports ``omni.replicator.core`` on the
+    # first RGB capture, but the default Kit experience does not pre-load that extension.
+    # Enable it right after launch and before the first env.step.
+    if getattr(args_cli, "video", False):
+        from isaaclab.sim.utils import enable_extension
+
+        enable_extension("omni.replicator.core")
     # override configurations with non-hydra CLI arguments
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
@@ -129,15 +141,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here
     env_cfg.seed = agent_cfg.seed
-    env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
 
     # multi-gpu training configuration
     if args_cli.distributed:
-        env_cfg.sim.device = f"cuda:{app_launcher.local_rank}"
-        agent_cfg.device = f"cuda:{app_launcher.local_rank}"
-
+        agent_cfg.device = env_cfg.sim.device
         # set seed to have diversity in different threads
-        seed = agent_cfg.seed + app_launcher.local_rank
+        rank = int(os.getenv("RANK", "0"))
+        seed = agent_cfg.seed + rank
         env_cfg.seed = seed
         agent_cfg.seed = seed
 
@@ -153,8 +163,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         log_dir += f"_{agent_cfg.run_name}"
     log_dir = os.path.join(log_root_path, log_dir)
 
+    # Isaac Lab 3.0 video recording: VideoRecorderCfg on the env config, wired after launch.
+    apply_video_recording(env_cfg, log_dir, args_cli)
+
     # create isaac environment
-    env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+    env = gym.make(args_cli.task, cfg=env_cfg)
 
     # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):
@@ -163,18 +176,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # save resume path before creating a new log_dir
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
-
-    # wrap for video recording
-    if args_cli.video:
-        video_kwargs = {
-            "video_folder": os.path.join(log_dir, "videos", "train"),
-            "step_trigger": lambda step: step % args_cli.video_interval == 0,
-            "video_length": args_cli.video_length,
-            "disable_logger": True,
-        }
-        print("[INFO] Recording videos during training.")
-        print_dict(video_kwargs, nesting=4)
-        env = gym.wrappers.RecordVideo(env, **video_kwargs)
 
     # wrap around environment for rsl-rl
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
@@ -210,6 +211,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+    # Delayed import: unitree_rl_lab.utils.export_deploy_cfg transitively pulls in
+    # site-packages `pxr` modules, which must not be imported before the Kit app
+    # starts (its extensions load their own matching pxr shared libraries).
+    from unitree_rl_lab.utils.export_deploy_cfg import export_deploy_cfg
+
     export_deploy_cfg(env.unwrapped, log_dir)
     # copy the environment configuration file to the log directory
     shutil.copy(
@@ -225,12 +231,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
 
 if __name__ == "__main__":
-    # Resolve task and agent configuration using Isaac Lab 3.0 GA API.
+    # Resolve task and agent configuration using Isaac Lab 3.0 GA API
+    # (must happen before launch so the launcher can scan the resolved config).
     env_cfg, agent_cfg = resolve_task_config(
         args_cli.task,
         "rsl_rl_cfg_entry_point",
     )
-    # run the main function
-    main(env_cfg, agent_cfg)
-    # close sim app
-    simulation_app.close()
+    # Pre-inject a headless Kit visualizer when --video is set (no-op otherwise).
+    pre_launch_video_config(env_cfg, args_cli)
+    # Launch the runtimes required by the resolved config (Kit / Newton / PhysX as selected).
+    with launch_simulation(env_cfg, args_cli):
+        main(env_cfg, agent_cfg)

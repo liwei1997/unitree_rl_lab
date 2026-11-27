@@ -3,14 +3,21 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Script to play a checkpoint of an RL agent from RSL-RL."""
+"""Script to play a checkpoint of an RL agent from RSL-RL (Isaac Lab 3.0 launch lifecycle)."""
 
 """Launch Isaac Sim Simulator first."""
 
 import argparse
 import sys
 
-from isaaclab.app import AppLauncher
+# Warp captures ``enable_backward`` when a module is created, which happens at
+# import time, so it has to be set before importing anything that defines Warp
+# kernels (same as the official Isaac Lab 3.0 entrypoints).
+import warp as wp
+
+wp.config.enable_backward = False
+
+from isaaclab.app import add_launcher_args, launch_simulation
 
 # local imports
 import cli_args  # isort: skip
@@ -33,22 +40,22 @@ parser.add_argument(
     help="Use the pre-trained checkpoint from Nucleus.",
 )
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
+parser.add_argument(
+    "--physics",
+    type=str,
+    choices=["physx", "isaacsim_physx", "newton_mjwarp", "newton_vbd", "ovphysx"],
+    default=None,
+    help="Physics backend override. Default: use the preset defined in the environment config (physx).",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
-# append AppLauncher cli args
-AppLauncher.add_app_launcher_args(parser)
-parser.set_defaults(visualizer="none")  # headless by default; unitree_rl_lab.sh -p overrides to kit
+# append Isaac Lab 3.0 launcher cli args
+# (no --viz passed => headless by default; `unitree_rl_lab.sh -p` overrides with --viz kit)
+add_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
-
-if args_cli.video:
-    args_cli.enable_cameras = True
 
 # clear out sys.argv for Hydra
 sys.argv = [sys.argv[0]] + hydra_args
-
-# launch omniverse app
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
 
 """Rest everything follows."""
 
@@ -66,7 +73,7 @@ installed_version = metadata.version("rsl-rl-lib")
 import isaaclab_tasks  # noqa: F401
 from isaaclab.envs import DirectMARLEnv, DirectMARLEnvCfg, DirectRLEnvCfg, ManagerBasedRLEnvCfg, multi_agent_to_single_agent
 from isaaclab.utils.assets import retrieve_file_path
-from isaaclab.utils.dict import print_dict
+from isaaclab_rl.entrypoints.common import apply_video_recording, pre_launch_video_config
 from isaaclab_rl.rsl_rl import (
     RslRlOnPolicyRunnerCfg,
     RslRlVecEnvWrapper,
@@ -82,7 +89,19 @@ import unitree_rl_lab.tasks  # noqa: F401
 
 
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
-    """Play with RSL-RL agent."""
+    """Play with RSL-RL agent.
+
+    Must run inside ``launch_simulation(env_cfg, args_cli)``: the launcher has already
+    resolved ``env_cfg.sim.device`` (including ``--device`` / ``--distributed``).
+    """
+
+    # Video recording: the Kit visualizer lazily imports ``omni.replicator.core`` on the
+    # first RGB capture, but the default Kit experience does not pre-load that extension.
+    # Enable it right after launch and before the first env.step.
+    if getattr(args_cli, "video", False):
+        from isaaclab.sim.utils import enable_extension
+
+        enable_extension("omni.replicator.core")
     # override configurations with non-hydra CLI arguments
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
     if args_cli.num_envs is not None:
@@ -109,24 +128,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     log_dir = os.path.dirname(resume_path)
 
+    # Isaac Lab 3.0 video recording: VideoRecorderCfg on the env config, wired after launch.
+    apply_video_recording(env_cfg, log_dir, args_cli, subdir="play", checkpoint_path=resume_path)
+
     # create isaac environment
-    env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+    env = gym.make(args_cli.task, cfg=env_cfg)
 
     # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
-
-    # wrap for video recording
-    if args_cli.video:
-        video_kwargs = {
-            "video_folder": os.path.join(log_dir, "videos", "play"),
-            "step_trigger": lambda step: step == 0,
-            "video_length": args_cli.video_length,
-            "disable_logger": True,
-        }
-        print("[INFO] Recording videos during play.")
-        print_dict(video_kwargs, nesting=4)
-        env = gym.wrappers.RecordVideo(env, **video_kwargs)
 
     # wrap around environment for rsl-rl
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
@@ -194,9 +204,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
 
 if __name__ == "__main__":
+    # Resolve task and agent configuration using Isaac Lab 3.0 GA API.
+    # play_mode=True triggers the env cfg's play_mode() overrides (num_envs, terrain,
+    # episode length, ...); must happen before launch so the launcher can scan the config.
     env_cfg, agent_cfg = resolve_task_config(
         args_cli.task,
         args_cli.agent,
+        play_mode=True,
     )
-    main(env_cfg, agent_cfg)
-    simulation_app.close()
+    # Pre-inject a headless Kit visualizer when --video is set (no-op otherwise).
+    pre_launch_video_config(env_cfg, args_cli)
+    # Launch the runtimes required by the resolved config (Kit / Newton / PhysX as selected).
+    with launch_simulation(env_cfg, args_cli):
+        main(env_cfg, agent_cfg)

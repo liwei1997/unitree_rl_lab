@@ -337,9 +337,9 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.physics_material = self.scene.terrain.physics_material
         self.sim.physics = PhysxCfg(gpu_max_rigid_patch_count=10 * 2**15)
 
-
-class RobotPlayEnvCfg(RobotEnvCfg):
-    def __post_init__(self):
-        super().__post_init__()
+    def play_mode(self):
+        """Play-mode overrides invoked by resolve_task_config(play_mode=True) in Isaac Lab 3.0."""
         self.scene.num_envs = 1
         self.episode_length_s = 1e9
+
+
