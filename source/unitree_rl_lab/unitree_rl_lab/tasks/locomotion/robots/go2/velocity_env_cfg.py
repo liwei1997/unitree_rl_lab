@@ -456,7 +456,9 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
     """Configuration for the locomotion velocity-tracking environment."""
 
     # Physics backend (preset-switchable)
-    sim: SimulationCfg = SimulationCfg(physics=PhysicsCfg())
+    # Go2HV uses a custom UnitreeActuator (torque-speed curve) that Newton-native
+    # actuators do not support, so use the deprecated Isaac Lab actuator path
+    sim: SimulationCfg = SimulationCfg(use_newton_actuators=False, physics=PhysicsCfg())
     # Scene settings
     scene: RobotSceneCfg = RobotSceneCfg(num_envs=4096, env_spacing=2.5)
     # Basic settings

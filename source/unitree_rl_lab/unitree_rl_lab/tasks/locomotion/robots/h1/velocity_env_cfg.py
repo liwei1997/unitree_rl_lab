@@ -456,7 +456,9 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
     """Configuration for the locomotion velocity-tracking environment."""
 
     # Physics backend (preset-switchable)
-    sim: SimulationCfg = SimulationCfg(physics=PhysicsCfg())
+    # H1 uses an explicit IdealPD actuator group; the Newton-native authoring path
+    # has a bug in this fork, so use the deprecated Isaac Lab actuator path (same semantics)
+    sim: SimulationCfg = SimulationCfg(use_newton_actuators=False, physics=PhysicsCfg())
     # Scene settings
     scene: RobotSceneCfg = RobotSceneCfg(num_envs=4096, env_spacing=2.5)
     # Basic settings
