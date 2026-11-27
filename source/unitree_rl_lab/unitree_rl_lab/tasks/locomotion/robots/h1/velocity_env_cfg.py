@@ -22,7 +22,7 @@ from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
 from isaaclab_newton.sensors import ContactSensorCfg as NewtonContactSensorCfg
 from isaaclab_physx.physics import PhysxCfg
 from isaaclab_physx.sensors import ContactSensorCfg as PhysXContactSensorCfg
-from isaaclab_tasks.utils import PresetCfg, preset
+from isaaclab_tasks.utils import PresetCfg
 
 from unitree_rl_lab.assets.robots.unitree import UNITREE_H1_CFG as ROBOT_CFG
 from unitree_rl_lab.tasks.locomotion import mdp
@@ -520,7 +520,6 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
                             f"Newton Warp renderer does not support '{data_type}'. Only rgb and depth are supported."
                         )
 
-
     def play_mode(self):
         """Play-mode overrides invoked by resolve_task_config(play_mode=True) in Isaac Lab 3.0."""
         self.scene.num_envs = 32
@@ -540,5 +539,3 @@ class RobotFlatEnvCfg(RobotEnvCfg):
         self.scene.terrain.terrain_generator = None
         self.scene.height_scanner = None
         self.curriculum.terrain_levels = None
-
-

@@ -341,5 +341,3 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
         """Play-mode overrides invoked by resolve_task_config(play_mode=True) in Isaac Lab 3.0."""
         self.scene.num_envs = 1
         self.episode_length_s = 1e9
-
-

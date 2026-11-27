@@ -520,7 +520,6 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
                             f"Newton Warp renderer does not support '{data_type}'. Only rgb and depth are supported."
                         )
 
-
     def play_mode(self):
         """Play-mode overrides invoked by resolve_task_config(play_mode=True) in Isaac Lab 3.0."""
         self.scene.num_envs = 32
@@ -540,5 +539,3 @@ class RobotFlatEnvCfg(RobotEnvCfg):
         self.scene.terrain.terrain_generator = None
         self.scene.height_scanner = None
         self.curriculum.terrain_levels = None
-
-
