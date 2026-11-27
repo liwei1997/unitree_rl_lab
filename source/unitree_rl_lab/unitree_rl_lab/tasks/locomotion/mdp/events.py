@@ -66,7 +66,7 @@ def newton_randomize_rigid_body_material(
     del dynamic_friction_range, num_buckets, make_consistent  # PhysX-only, ignored by Newton
 
     import isaaclab_newton.physics.newton_manager as newton_manager_module
-    from newton.solvers import SolverNotifyFlags
+    from newton import ModelFlags
 
     asset = env.scene[asset_cfg.name]
     device = env.device
@@ -123,4 +123,4 @@ def newton_randomize_rigid_body_material(
     if hasattr(model, "mujoco") and getattr(model.mujoco, "geom_solmix", None) is not None:
         wp.to_torch(model.mujoco.geom_solmix)[0] = 0.0
 
-    newton_manager_module.NewtonManager.add_model_change(SolverNotifyFlags.SHAPE_PROPERTIES)
+    newton_manager_module.NewtonManager.add_model_change(ModelFlags.SHAPE_PROPERTIES)
