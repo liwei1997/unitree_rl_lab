@@ -76,19 +76,24 @@ def run_simulator(sim: sim_utils.SimulationContext, scene: InteractiveScene):
     time_steps = torch.zeros(scene.num_envs, dtype=torch.long, device=sim.device)
 
     # Simulation loop
+    all_env_ids = torch.arange(scene.num_envs, dtype=torch.long, device=sim.device)
     while simulation_app.is_running():
         time_steps += 1
         reset_ids = time_steps >= motion.time_step_total
         time_steps[reset_ids] = 0
 
-        root_states = robot.data.default_root_state.clone()
+        # 3.0: data properties return ProxyArray; select the torch view explicitly
+        root_states = robot.data.default_root_state.torch.clone()
         root_states[:, :3] = motion.body_pos_w[time_steps][:, 0] + scene.env_origins[:, None, :]
         root_states[:, 3:7] = motion.body_quat_w[time_steps][:, 0]
         root_states[:, 7:10] = motion.body_lin_vel_w[time_steps][:, 0]
         root_states[:, 10:] = motion.body_ang_vel_w[time_steps][:, 0]
 
-        robot.write_root_state_to_sim(root_states)
-        robot.write_joint_state_to_sim(motion.joint_pos[time_steps], motion.joint_vel[time_steps])
+        # 3.0: state write methods split into pose/velocity _index variants
+        robot.write_root_pose_to_sim_index(root_pose=root_states[:, :7], env_ids=all_env_ids)
+        robot.write_root_velocity_to_sim_index(root_velocity=root_states[:, 7:13], env_ids=all_env_ids)
+        robot.write_joint_position_to_sim_index(position=motion.joint_pos[time_steps], env_ids=all_env_ids)
+        robot.write_joint_velocity_to_sim_index(velocity=motion.joint_vel[time_steps], env_ids=all_env_ids)
         scene.write_data_to_sim()
         sim.render()  # We don't want physic (sim.step())
         scene.update(sim_dt)

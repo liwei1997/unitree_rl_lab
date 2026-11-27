@@ -14,6 +14,13 @@ class BasePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     save_interval = 500
     experiment_name = ""  # same as task name
     empirical_normalization = False
+    # Explicitly route observation groups to actor/critic. RSL-RL's implicit
+    # fallback for an empty ``obs_groups`` dict (rsl_rl/utils/utils.py) is
+    # scheduled for removal in a future release.
+    obs_groups = {
+        "actor": ["policy"],
+        "critic": ["critic"],
+    }
     policy = RslRlPpoActorCriticCfg(
         init_noise_std=1.0,
         noise_std_type="log",

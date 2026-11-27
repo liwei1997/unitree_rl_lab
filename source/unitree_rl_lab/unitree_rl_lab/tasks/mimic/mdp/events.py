@@ -37,6 +37,8 @@ def randomize_joint_default_pos(
     # resolve joint indices
     if asset_cfg.joint_ids == slice(None):
         joint_ids = slice(None)  # for optimization purposes
+    elif isinstance(asset_cfg.joint_ids, torch.Tensor):
+        joint_ids = asset_cfg.joint_ids  # already resolved to a tensor, avoid copy-construct warning
     else:
         joint_ids = torch.tensor(asset_cfg.joint_ids, dtype=torch.int, device=asset.device)
 
@@ -76,6 +78,8 @@ def randomize_rigid_body_com(
     # resolve body indices
     if asset_cfg.body_ids == slice(None):
         body_ids = torch.arange(asset.num_bodies, dtype=torch.int, device="cpu")
+    elif isinstance(asset_cfg.body_ids, torch.Tensor):
+        body_ids = asset_cfg.body_ids.cpu()  # already resolved to a tensor; this function operates on CPU tensors
     else:
         body_ids = torch.tensor(asset_cfg.body_ids, dtype=torch.int, device="cpu")
 
