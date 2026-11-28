@@ -522,6 +522,7 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
 
     def play_mode(self):
         """Play-mode overrides invoked by resolve_task_config(play_mode=True) in Isaac Lab 3.0."""
+        super().play_mode()
         self.scene.num_envs = 32
         if self.scene.terrain.terrain_generator is not None:
             self.scene.terrain.terrain_generator.num_rows = 2
