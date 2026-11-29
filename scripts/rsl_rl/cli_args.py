@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import random
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,7 @@ def add_rsl_rl_args(parser: argparse.ArgumentParser):
     arg_group.add_argument(
         "--experiment_name", type=str, default=None, help="Name of the experiment folder where logs will be stored."
     )
+    arg_group.add_argument("--seed", type=int, default=None, help="Seed used for the environment and agent.")
     arg_group.add_argument("--run_name", type=str, default=None, help="Run name suffix to the log directory.")
     # -- load arguments
     arg_group.add_argument("--resume", action="store_true", default=None, help="Whether to resume from a checkpoint.")
@@ -118,3 +120,26 @@ def update_rsl_rl_cfg(agent_cfg: RslRlOnPolicyRunnerCfg, args_cli: argparse.Name
         agent_cfg.experiment_name = task_name.lower().replace("-", "_").removesuffix("_play")
 
     return agent_cfg
+
+
+def resolve_checkpoint_path(log_root_path: str, checkpoint: str | None, load_run: str | None) -> str:
+    """Resolve the checkpoint to load. Shared by the train and play entrypoints.
+
+    Resolution order for ``checkpoint``:
+      1. existing local file (absolute or relative) -> used as-is;
+      2. remote path (contains ``"://"``) -> fetched via ``retrieve_file_path``;
+      3. anything else is treated as a checkpoint name looked up under
+         ``log_root_path`` with ``get_checkpoint_path`` (train-style resume).
+
+    When ``checkpoint`` is empty, resolves to the latest checkpoint of the
+    selected (or latest) run under ``log_root_path``.
+    """
+    from isaaclab.utils.assets import retrieve_file_path
+    from isaaclab_tasks.utils import get_checkpoint_path
+
+    if checkpoint:
+        if os.path.isfile(checkpoint):
+            return os.path.abspath(checkpoint)
+        if "://" in checkpoint:
+            return retrieve_file_path(checkpoint)
+    return get_checkpoint_path(log_root_path, load_run, checkpoint)
