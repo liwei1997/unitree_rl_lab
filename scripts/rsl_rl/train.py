@@ -67,22 +67,23 @@ args_cli, hydra_args = parser.parse_known_args()
 # clear out sys.argv for Hydra
 sys.argv = [sys.argv[0]] + hydra_args
 
-"""Check for minimum supported RSL-RL version."""
+"""Check for the supported RSL-RL version."""
 
 import importlib.metadata as metadata
 
 from packaging import version
 
-# for distributed training, check minimum supported rsl-rl version
-RSL_RL_VERSION = "2.3.1"
-installed_version = metadata.version("rsl-rl-lib")
-if args_cli.distributed and version.parse(installed_version) < version.parse(RSL_RL_VERSION):
+# Isaac Lab 3.0 officially supports rsl-rl-lib==5.5.1.
+RSL_RL_VERSION = "5.5.1"
+if version.parse(metadata.version("rsl-rl-lib")) < version.parse(RSL_RL_VERSION):
     print(
-        f"Please install the correct version of RSL-RL.\nExisting version is: '{installed_version}'"
-        f" and required version is: '{RSL_RL_VERSION}'.\nTo install the correct version, run:"
-        f"\n\n\tuv pip install rsl-rl-lib=={RSL_RL_VERSION}\n"
+        f"Please install the correct version of RSL-RL.\nExisting version is:"
+        f" '{metadata.version('rsl-rl-lib')}' and required version is: '{RSL_RL_VERSION}'.\nTo install the"
+        f" correct version, run:\n\n\tuv pip install rsl-rl-lib=={RSL_RL_VERSION}\n"
     )
     exit(1)
+
+installed_version = metadata.version("rsl-rl-lib")
 
 """Rest everything follows."""
 
@@ -180,7 +181,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # wrap around environment for rsl-rl
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
 
-    # handle deprecated configurations for rsl-rl version compatibility
+    # Sanitize the agent cfg for the installed rsl-rl: drops the legacy model
+    # fields that dataclass defaults leave behind, which the model constructors
+    # of rsl-rl 5.5.1 do not accept.
     agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed_version)
 
     # RslRlVecEnvWrapper resets once in its constructor without passing a seed.

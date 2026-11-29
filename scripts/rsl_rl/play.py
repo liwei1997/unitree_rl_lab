@@ -68,6 +68,16 @@ import torch
 from packaging import version
 from rsl_rl.runners import OnPolicyRunner
 
+# Isaac Lab 3.0 officially supports rsl-rl-lib==5.5.1.
+RSL_RL_VERSION = "5.5.1"
+if version.parse(metadata.version("rsl-rl-lib")) < version.parse(RSL_RL_VERSION):
+    print(
+        f"Please install the correct version of RSL-RL.\nExisting version is:"
+        f" '{metadata.version('rsl-rl-lib')}' and required version is: '{RSL_RL_VERSION}'.\nTo install the"
+        f" correct version, run:\n\n\tuv pip install rsl-rl-lib=={RSL_RL_VERSION}\n"
+    )
+    exit(1)
+
 installed_version = metadata.version("rsl-rl-lib")
 
 import isaaclab_tasks  # noqa: F401
@@ -77,8 +87,6 @@ from isaaclab_rl.entrypoints.common import apply_video_recording, pre_launch_vid
 from isaaclab_rl.rsl_rl import (
     RslRlOnPolicyRunnerCfg,
     RslRlVecEnvWrapper,
-    export_policy_as_jit,
-    export_policy_as_onnx,
     handle_deprecated_rsl_rl_cfg,
 )
 from isaaclab_rl.utils.pretrained_checkpoint import get_published_pretrained_checkpoint
@@ -117,7 +125,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if args_cli.disable_fabric:
         env_cfg.sim.use_fabric = False
 
-    # handle deprecated configurations for rsl-rl version compatibility
+    # Sanitize the agent cfg for the installed rsl-rl: drops the legacy model
+    # fields that dataclass defaults leave behind, which the model constructors
+    # of rsl-rl 5.5.1 do not accept.
     agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed_version)
 
     # specify directory for logging experiments
@@ -175,22 +185,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # export the trained policy to JIT and ONNX formats
     export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
-    if version.parse(installed_version) >= version.parse("4.0.0"):
-        runner.export_policy_to_jit(path=export_model_dir, filename="policy.pt")
-        runner.export_policy_to_onnx(path=export_model_dir, filename="policy.onnx")
-    else:
-        if version.parse(installed_version) >= version.parse("2.3.0"):
-            policy_nn = runner.alg.policy
-        else:
-            policy_nn = runner.alg.actor_critic
-        if hasattr(policy_nn, "actor_obs_normalizer"):
-            normalizer = policy_nn.actor_obs_normalizer
-        elif hasattr(policy_nn, "student_obs_normalizer"):
-            normalizer = policy_nn.student_obs_normalizer
-        else:
-            normalizer = None
-        export_policy_as_jit(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.pt")
-        export_policy_as_onnx(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.onnx")
+    runner.export_policy_to_jit(path=export_model_dir, filename="policy.pt")
+    runner.export_policy_to_onnx(path=export_model_dir, filename="policy.onnx")
 
     dt = env.unwrapped.step_dt
 
@@ -204,8 +200,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             with torch.inference_mode():
                 actions = policy(obs)
                 obs, _, dones, _ = env.step(actions)
-                if version.parse(installed_version) >= version.parse("4.0.0"):
-                    policy.reset(dones)
+                policy.reset(dones)
             if args_cli.video:
                 timestep += 1
                 if timestep == args_cli.video_length:
