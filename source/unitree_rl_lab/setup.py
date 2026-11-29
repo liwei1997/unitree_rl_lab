@@ -3,7 +3,7 @@
 import os
 import toml
 
-from setuptools import setup
+from setuptools import find_packages, setup
 
 # Obtain the extension data from the extension.toml file
 EXTENSION_PATH = os.path.dirname(os.path.realpath(__file__))
@@ -14,15 +14,15 @@ EXTENSION_TOML_DATA = toml.load(os.path.join(EXTENSION_PATH, "config", "extensio
 INSTALL_REQUIRES = [
     # NOTE: Add dependencies
     "psutil",
-    # Validated RSL-RL range (train/play enforce the same bounds at runtime);
-    # pin tighter once a newer release is tested.
-    "rsl-rl-lib>=5.5.1,<6.0.0",
+    # This repository is validated against exactly 5.5.1 (train/play enforce
+    # a >=5.5.1 runtime floor as well); bump once a newer release is tested.
+    "rsl-rl-lib==5.5.1",
 ]
 
 # Installation operation
 setup(
     name="unitree_rl_lab",
-    packages=["unitree_rl_lab"],
+    packages=find_packages(),  # editable installs previously masked missing subpackages
     author=EXTENSION_TOML_DATA["package"]["author"],
     maintainer=EXTENSION_TOML_DATA["package"]["maintainer"],
     url=EXTENSION_TOML_DATA["package"]["repository"],
