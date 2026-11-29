@@ -66,6 +66,11 @@ _ut_rl_lab_python_argcomplete_wrapper() {
         ' "${UNITREE_RL_LAB_PATH}" )
     fi
 
+    # Capture the completion run's stderr: argcomplete itself is quiet, so any
+    # error output means the task scan failed and would otherwise stay hidden.
+    local err_file
+    err_file="$(mktemp 2>/dev/null || true)"
+
     COMPREPLY=( $(IFS="${IFS}" \
         COMP_LINE="${COMP_LINE}" \
         COMP_POINT="${COMP_POINT}" \
@@ -73,7 +78,16 @@ _ut_rl_lab_python_argcomplete_wrapper() {
         _ARGCOMPLETE=1 \
         _ARGCOMPLETE_SUPPRESS_SPACE="${SUPPRESS_SPACE}" \
         "${run[@]}" \
-        8>&1 9>&2 1>/dev/null 2>/dev/null) )
+        8>&1 9>&2 1>/dev/null 2>"${err_file:-/dev/null}") )
+
+    if [[ ${#COMPREPLY[@]} -eq 0 && -n "${err_file}" && -s "${err_file}" ]]; then
+        # Show the failure on the terminal without disturbing line editing.
+        {
+            echo "[unitree_rl_lab] task completion failed; recent error output:"
+            tail -n 5 "${err_file}"
+        } >/dev/tty 2>/dev/null || true
+    fi
+    [[ -n "${err_file}" ]] && rm -f "${err_file}"
 }
 
 if [[ -n "${BASH_VERSION:-}" ]] && declare -F complete >/dev/null 2>&1; then
@@ -90,8 +104,12 @@ Commands:
   -l, --list      List available Unitree environments
   -t, --train     Train headless (visualizer: none)
   -p, --play      Play with the Kit visualizer
-  -n, --newton    Train headless with the Newton physics preset
   -h, --help      Show this help
+
+Extra arguments are passed through to the Python entrypoint, including Hydra
+overrides. To train with the Newton physics preset:
+
+  ./unitree_rl_lab.sh -t --task Unitree-Go2-Velocity-Flat presets=newton
 
 Python interpreter:
   <unitree_rl_lab repository>/.venv/bin/python
@@ -128,11 +146,6 @@ case "${1:-}" in
     -t|--train)
         shift
         _ut_run_python "${UNITREE_RL_LAB_PATH}/scripts/rsl_rl/train.py" --viz none "$@"
-        ;;
-
-    -n|--newton)
-        shift
-        _ut_run_python "${UNITREE_RL_LAB_PATH}/scripts/rsl_rl/train.py" --viz none "$@" presets=newton
         ;;
 
     -h|--help)
