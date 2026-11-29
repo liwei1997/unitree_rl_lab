@@ -102,7 +102,7 @@ Usage: ./unitree_rl_lab.sh <command> [arguments]
 Commands:
   -i, --install   Install Unitree RL Lab into this repository's .venv
   -l, --list      List available Unitree environments
-  -t, --train     Train headless (visualizer: none)
+  -t, --train     Train (headless by default; use --video to record)
   -p, --play      Play with the Kit visualizer
   -h, --help      Show this help
 
@@ -145,7 +145,10 @@ case "${1:-}" in
 
     -t|--train)
         shift
-        _ut_run_python "${UNITREE_RL_LAB_PATH}/scripts/rsl_rl/train.py" --viz none "$@"
+        # No forced --viz: 3.0 is headless by default, but an explicit
+        # `--viz none` would make the official `--video` recording path
+        # (pre_launch_video_config) refuse to run with no other video source.
+        _ut_run_python "${UNITREE_RL_LAB_PATH}/scripts/rsl_rl/train.py" "$@"
         ;;
 
     -h|--help)
