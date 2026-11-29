@@ -4,107 +4,19 @@
 # Python is always taken from: <repo>/.venv/bin/python
 
 export UNITREE_RL_LAB_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
-python_exe="${UNITREE_RL_LAB_PATH}/.venv/bin/python"
 
-_ut_require_python() {
-    if [[ ! -x "${python_exe}" ]]; then
-        echo "[Error] Unitree RL Lab .venv Python not found: ${python_exe}" >&2
-        echo "        Create the environment in this repository with uv first." >&2
-        return 1
-    fi
+# Python interpreter + Isaac Sim runtime setup live in scripts/unitree_runtime.sh
+# so that bash completion (below) can reuse the exact same environment.
+source "${UNITREE_RL_LAB_PATH}/scripts/unitree_runtime.sh"
+# Keep the historical name for callers/aliases.
+python_exe="${ut_python_exe}"
 
-    if ! "${python_exe}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; then
-        echo "[Error] Unitree RL Lab requires Python >= 3.12." >&2
-        echo "        Interpreter: ${python_exe}" >&2
-        return 1
-    fi
-
-    return 0
-}
-
-# Isaac Lab 3.0 runtime environment setup.
-_ut_setup_isaaclab_runtime() {
-    export RESOURCE_NAME="${RESOURCE_NAME:-IsaacSim}"
-
-    if [[ -z "${ISAACLAB_PATH:-}" ]]; then
-        return 0
-    fi
-
-    if [[ ! -d "${ISAACLAB_PATH}" ]]; then
-        echo "[Error] ISAACLAB_PATH does not exist: ${ISAACLAB_PATH}" >&2
-        return 1
-    fi
-
-    if [[ -d "${ISAACLAB_PATH}/source/isaaclab" ]]; then
-        export PYTHONPATH="${ISAACLAB_PATH}/source/isaaclab${PYTHONPATH:+:${PYTHONPATH}}"
-    fi
-
-    local isaac_sim_dir="${ISAACLAB_PATH}/_isaac_sim"
-
-    # Downloaded Isaac Sim binary requires a venv created
-    # from its bundled Python.
-    if [[ -d "${isaac_sim_dir}" && ! -f "${isaac_sim_dir}/.isaaclab_source_build" ]]; then
-        local sim_root venv_home
-
-        sim_root="$(readlink -f "${isaac_sim_dir}" 2>/dev/null || true)"
-        venv_home="$(sed -n 's/^[[:space:]]*home[[:space:]]*=[[:space:]]*//p' \
-            "${UNITREE_RL_LAB_PATH}/.venv/pyvenv.cfg" 2>/dev/null | head -n 1)"
-        venv_home="$(readlink -f "${venv_home}" 2>/dev/null || true)"
-
-        if [[ -z "${sim_root}" || -z "${venv_home}" ]]; then
-            echo "[Error] Could not verify the Python base used by Unitree .venv." >&2
-            echo "        Check ${UNITREE_RL_LAB_PATH}/.venv/pyvenv.cfg" >&2
-            return 1
-        fi
-
-        case "${venv_home}" in
-            "${sim_root}"|"${sim_root}"/*)
-                ;;
-            *)
-                echo "[Error] This Isaac Sim binary requires the Unitree .venv to be created from its bundled Python." >&2
-                echo "        Expected Python under: ${isaac_sim_dir}/kit/python/bin/" >&2
-                echo "        Recreate .venv with uv venv --python <bundled-python> .venv" >&2
-                return 1
-                ;;
-        esac
-    fi
-
-    if [[ -f "${isaac_sim_dir}/setup_conda_env.sh" ]]; then
-        # Despite its name, this script exports Isaac Sim runtime paths.
-        # shellcheck disable=SC1091
-        source "${isaac_sim_dir}/setup_conda_env.sh" >/dev/null 2>&1 || {
-            echo "[Error] Failed to source ${isaac_sim_dir}/setup_conda_env.sh" >&2
-            return 1
-        }
-
-    elif [[ -f "${isaac_sim_dir}/setup_python_env.sh" ]]; then
-        export ISAAC_PATH="${isaac_sim_dir}"
-        export CARB_APP_PATH="${ISAAC_PATH}/kit"
-        export EXP_PATH="${ISAAC_PATH}/apps"
-
-        # shellcheck disable=SC1091
-        source "${isaac_sim_dir}/setup_python_env.sh" >/dev/null 2>&1 || {
-            echo "[Error] Failed to source ${isaac_sim_dir}/setup_python_env.sh" >&2
-            return 1
-        }
-
-        # Keep the active .venv packages ahead of Kit pip_prebundle.
-        local env_site_packages
-        env_site_packages="$("${python_exe}" -c 'import site; print(site.getsitepackages()[0])' 2>/dev/null || true)"
-
-        if [[ -n "${env_site_packages}" ]]; then
-            export PYTHONPATH="${env_site_packages}${PYTHONPATH:+:${PYTHONPATH}}"
-        fi
-    fi
-
-    return 0
-}
-
-_ut_run_python() {
-    _ut_require_python || return 1
-    _ut_setup_isaaclab_runtime || return 1
-    "${python_exe}" "$@"
-}
+_ut_run_python() (
+    cd "${UNITREE_RL_LAB_PATH}" || exit 1
+    _ut_require_python || exit 1
+    _ut_setup_isaaclab_runtime || exit 1
+    exec "${python_exe}" "$@"
+)
 
 _ut_install() {
     _ut_require_python || return 1
@@ -138,13 +50,29 @@ _ut_rl_lab_python_argcomplete_wrapper() {
 
     [[ -x "${python_exe}" ]] || return 0
 
+    if [[ -z "${ISAACLAB_PATH:-}" ]]; then
+        # No Isaac Lab runtime to set up; complete directly.
+        local -a run=( "${python_exe}" "${UNITREE_RL_LAB_PATH}/scripts/rsl_rl/train.py" )
+    else
+        # Reproduce the runtime environment that _ut_run_python sets up (Isaac
+        # Sim paths, PYTHONPATH) in a throwaway subshell, otherwise `--task`
+        # completion can fail even though the real launch works.  The
+        # interactive shell itself is not modified.
+        local -a run=( bash -c '
+            export UNITREE_RL_LAB_PATH="$0"
+            source "${UNITREE_RL_LAB_PATH}/scripts/unitree_runtime.sh" >/dev/null 2>&1 || exit 1
+            _ut_setup_isaaclab_runtime >/dev/null 2>&1 || exit 1
+            exec "${ut_python_exe}" "${UNITREE_RL_LAB_PATH}/scripts/rsl_rl/train.py"
+        ' "${UNITREE_RL_LAB_PATH}" )
+    fi
+
     COMPREPLY=( $(IFS="${IFS}" \
         COMP_LINE="${COMP_LINE}" \
         COMP_POINT="${COMP_POINT}" \
         COMP_TYPE="${COMP_TYPE}" \
         _ARGCOMPLETE=1 \
         _ARGCOMPLETE_SUPPRESS_SPACE="${SUPPRESS_SPACE}" \
-        "${python_exe}" "${UNITREE_RL_LAB_PATH}/scripts/rsl_rl/train.py" \
+        "${run[@]}" \
         8>&1 9>&2 1>/dev/null 2>/dev/null) )
 }
 
@@ -169,8 +97,10 @@ Python interpreter:
   <unitree_rl_lab repository>/.venv/bin/python
 
 Optional runtime configuration:
-  Set ISAACLAB_PATH to the Isaac Lab 3.0 source directory if its source
-  tree or local _isaac_sim runtime setup must be added to the environment.
+  Set ISAACLAB_PATH to the Isaac Lab 3.0 source directory to pick up its
+  local _isaac_sim runtime setup.  ISAACLAB_PATH only provides runtime paths;
+  all Isaac Lab Python packages must be installed into this repository's
+  .venv (they are not injected into PYTHONPATH).
 USAGE
 }
 
