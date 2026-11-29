@@ -528,6 +528,12 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
             self.scene.terrain.terrain_generator.num_rows = 2
             self.scene.terrain.terrain_generator.num_cols = 1
         self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges
+        # Play is for observation and checkpoint evaluation: no in-episode
+        # curriculum progression.  The base play_mode() already disables
+        # observation corruption, so the policy sees exactly the 45-dim
+        # (noise-free) observations it was deployed with.
+        self.curriculum.terrain_levels = None
+        self.curriculum.lin_vel_cmd_levels = None
 
 
 @configclass
