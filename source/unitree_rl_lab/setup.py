@@ -14,6 +14,9 @@ EXTENSION_TOML_DATA = toml.load(os.path.join(EXTENSION_PATH, "config", "extensio
 INSTALL_REQUIRES = [
     # NOTE: Add dependencies
     "psutil",
+    # Validated RSL-RL range (train/play enforce the same bounds at runtime);
+    # pin tighter once a newer release is tested.
+    "rsl-rl-lib>=5.5.1,<6.0.0",
 ]
 
 # Installation operation
