@@ -18,11 +18,11 @@ class BasePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # ``{}`` (``rsl_rl/utils/utils.py:215-260``) inspects the env's obs dict
     # and quietly turns this into ASYMMETRIC AC if a ``"critic"`` key is
     # present (its ``default_set_name == "critic"`` branch picks the
-    # ``"critic"`` group).  G1 Manager / Direct cfgs DO emit a privileged
-    # ``critic`` obs group (with ``base_lin_vel`` and
-    # ``enable_corruption=False``), so the fallback would silently activate
-    # asymmetric AC and break a controlled symmetric-vs-asymmetric parity
-    # study.  The explicit list below short-circuits that fallback.
+    # ``"critic"`` group).  G1 cfgs DO emit a privileged ``critic`` obs group
+    # (with ``base_lin_vel`` and ``enable_corruption=False``), so the fallback
+    # would silently activate asymmetric AC and break a controlled
+    # symmetric-vs-asymmetric parity study.  The explicit list below
+    # short-circuits that fallback.
     obs_groups = {
         "actor": ["policy"],
         "critic": ["policy"],
@@ -50,3 +50,21 @@ class BasePPORunnerCfg(RslRlOnPolicyRunnerCfg):
         desired_kl=0.01,
         max_grad_norm=1.0,
     )
+
+@configclass
+class AsymmetricPPORunnerCfg(BasePPORunnerCfg):
+    """Asymmetric actor-critic PPO configuration.
+
+    Routes the actor to the noisy ``policy`` observation group and the critic
+    to the privileged, noise-free ``critic`` group, matching the pre-3.0
+    ``RslRlPpoActorCriticCfg`` training semantics used by Go2.
+
+    Note: checkpoints whose critic was trained on the ``policy`` group are not
+    loadable by a critic built from the ``critic`` group; retrain after
+    switching.
+    """
+
+    obs_groups = {
+        "actor": ["policy"],
+        "critic": ["critic"],
+    }
