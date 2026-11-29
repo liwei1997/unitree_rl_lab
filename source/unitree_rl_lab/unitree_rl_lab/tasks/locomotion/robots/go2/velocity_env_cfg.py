@@ -527,6 +527,10 @@ class RobotEnvCfg(ManagerBasedRLEnvCfg):
         if self.scene.terrain.terrain_generator is not None:
             self.scene.terrain.terrain_generator.num_rows = 2
             self.scene.terrain.terrain_generator.num_cols = 1
+            # __post_init__ enabled the generator's curriculum flag for
+            # training; play mode disables the terrain curriculum term, so keep
+            # the generator in sync (static terrain, no difficulty sweep).
+            self.scene.terrain.terrain_generator.curriculum = False
         self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges
         # Play is for observation and checkpoint evaluation: no in-episode
         # curriculum progression.  The base play_mode() already disables
