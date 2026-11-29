@@ -6,9 +6,15 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
+import numbers
 import os
 import random
+import sys
 from typing import TYPE_CHECKING
+
+import yaml
 
 if TYPE_CHECKING:
     from isaaclab.envs import DirectMARLEnvCfg, DirectRLEnvCfg, ManagerBasedRLEnvCfg
@@ -154,7 +160,7 @@ def resolve_checkpoint_path(log_root_path: str, checkpoint: str | None, load_run
     return get_checkpoint_path(log_root_path, load_run, checkpoint)
 
 
-def verify_resume_cfg_compat(resume_path: str, env_cfg, agent_cfg) -> None:
+def verify_resume_cfg_compat(resume_path: str, env_cfg, agent_cfg, env=None) -> None:
     """Verify the checkpoint's training-time config matches the current config.
 
     Weight files load fine whenever tensor *shapes* are unchanged, but silently
@@ -164,13 +170,18 @@ def verify_resume_cfg_compat(resume_path: str, env_cfg, agent_cfg) -> None:
     the ``params/env.yaml`` and ``params/agent.yaml`` dumped next to the run's
     checkpoints and exits with a clear error on any mismatch.
 
+    Observation terms are compared field by field (func/params/scale/clip/
+    history_length/modifiers); ``noise`` is excluded because play_mode()
+    legitimately disables it and it never changes the network interface.
+    Action terms compare scale/offset/clip, including dict-valued per-joint
+    values.  If a live ``env`` (the unwrapped ManagerBasedRLEnv) is given and
+    the run has a ``params/interface.json`` (resolved joint order and per-term
+    observation dims, dumped by train at startup), the resolved interface is
+    verified as well, catching changes hidden behind ".*" regexes.
+
     Checkpoints without ``params/`` (pre-3.0 layout) cannot be verified; a
     warning is printed and loading proceeds.
     """
-    import sys
-
-    import yaml
-
     params_dir = os.path.join(os.path.dirname(resume_path), "params")
     env_yaml_path = os.path.join(params_dir, "env.yaml")
     agent_yaml_path = os.path.join(params_dir, "agent.yaml")
@@ -181,15 +192,22 @@ def verify_resume_cfg_compat(resume_path: str, env_cfg, agent_cfg) -> None:
         )
         return
 
-    # NOTE: use unsafe_load, not safe_load.  isaaclab's dump_yaml writes these
-    # files with the full dumper, so they contain !!python/tuple and
-    # !!python/object tags that safe_load cannot construct.  The files are
-    # produced by our own training process, so parsing them is safe in
-    # practice; the result is only used for config comparison, never exec'd.
-    with open(env_yaml_path) as f:
-        old_env = yaml.unsafe_load(f) or {}
-    with open(agent_yaml_path) as f:
-        old_agent = yaml.unsafe_load(f) or {}
+    # dump_yaml serializes the config dataclasses with the full dumper, so
+    # these files contain !!python/tuple and builtins.slice tags that
+    # safe_load cannot construct.  The restricted loader below accepts exactly
+    # those data-only tags and rejects every other Python tag, so a modified
+    # or foreign params file fails closed instead of executing embedded code.
+    # A parse failure is fatal: without the dumped config the interface
+    # cannot be verified, so loading must be refused.
+    try:
+        with open(env_yaml_path) as f:
+            old_env = yaml.load(f, Loader=_restricted_yaml_loader()) or {}
+        with open(agent_yaml_path) as f:
+            old_agent = yaml.load(f, Loader=_restricted_yaml_loader()) or {}
+    except (yaml.YAMLError, OSError) as e:
+        print(f"[ERROR] Failed to parse checkpoint params next to {resume_path}: {e}")
+        print("Refusing to load the checkpoint because its interface cannot be verified.")
+        sys.exit(1)
 
     issues: list[str] = []
 
@@ -231,6 +249,11 @@ def verify_resume_cfg_compat(resume_path: str, env_cfg, agent_cfg) -> None:
                     f"observation group {group_name!r} term names/order changed: "
                     f"checkpoint {old_terms!r}, current {cur_terms!r}"
                 )
+            else:
+                # Same names/order: same-dimension terms can still change
+                # meaning through scale/clip/func/params; compare per field.
+                for term in old_terms:
+                    _compare_obs_term_fields(old_group, cur_group, group_name, term, issues)
 
     # --- actions: term names, order, and scale/offset per term ---
     old_actions = (old_env.get("actions") or {})
@@ -252,10 +275,17 @@ def verify_resume_cfg_compat(resume_path: str, env_cfg, agent_cfg) -> None:
             for name in old_names:
                 old_term = old_actions[name] or {}
                 cur_term = cur_actions[name] or {}
-                for key in ("scale", "offset"):
-                    if key in old_term and hasattr(cur_term, key):
-                        if _as_float_list(old_term[key]) != _as_float_list(getattr(cur_term, key)):
-                            issues.append(f"action term {name!r} {key} changed")
+                # dict-valued fields (per-joint scale/clip, e.g. {".*": (-100, 100)})
+                # must stay comparable through normalization instead of
+                # collapsing to None.
+                for key in ("scale", "offset", "clip"):
+                    old_val = old_term.get(key) if isinstance(old_term, dict) else getattr(old_term, key, None)
+                    cur_val = cur_term.get(key) if isinstance(cur_term, dict) else getattr(cur_term, key, None)
+                    if _normalize_value(old_val) != _normalize_value(cur_val):
+                        issues.append(
+                            f"action term {name!r} {key!r} changed: "
+                            f"checkpoint {old_val!r}, current {cur_val!r}"
+                        )
 
     # --- robot joints: names and order ---
     old_joints = ((old_env.get("scene") or {}).get("robot") or {}).get("joint_names")
@@ -272,6 +302,10 @@ def verify_resume_cfg_compat(resume_path: str, env_cfg, agent_cfg) -> None:
         issues.append(
             f"physics backend changed: checkpoint was trained on {old_backend!r}, current config uses {cur_backend!r}"
         )
+
+    # --- resolved interface (live env): actual joint order + per-term dims ---
+    if env is not None:
+        _verify_resolved_interface(env, params_dir, issues)
 
     if issues:
         print(f"[ERROR] Checkpoint {resume_path} was trained with a different interface:")
@@ -297,15 +331,259 @@ def _obs_term_names(group) -> list[str]:
     return [k for k, v in vars(group).items() if not k.startswith("_") and hasattr(v, "func")]
 
 
-def _as_float_list(value) -> list[float] | None:
-    """Normalize a scalar or list to a list of floats for comparison, or None."""
-    if value is None:
-        return None
+# Interface-relevant fields of an observation term.  ``noise`` is excluded on
+# purpose: play_mode() legitimately disables observation noise, and noise
+# never changes the network interface.
+_OBS_TERM_FIELDS = ("func", "params", "scale", "clip", "history_length", "modifiers")
+
+
+def _restricted_yaml_loader():
+    """YAML loader for checkpoint params files that cannot execute code.
+
+    ``dump_yaml`` serializes config dataclasses with the full dumper, so
+    ``params/env.yaml`` / ``params/agent.yaml`` contain ``!!python/tuple`` and
+    ``!!python/object/apply:builtins.slice`` tags.  ``yaml.safe_load`` cannot
+    construct them, but ``yaml.unsafe_load`` would build arbitrary Python
+    objects.  This loader accepts exactly those two data-only tags and rejects
+    every other Python tag, so a modified or foreign params file fails closed
+    instead of running embedded code.
+    """
+
+    class _Loader(yaml.SafeLoader):
+        pass
+
+    def _construct_python_tuple(loader, node):
+        return tuple(loader.construct_sequence(node, deep=True))
+
+    def _construct_python_slice(loader, node):
+        return slice(*loader.construct_sequence(node, deep=True))
+
+    # The whitelist is the registration itself: only these exact tags build
+    # anything.  Every other Python tag (any other !!python/object/apply:*,
+    # !!python/name:*, !!python/object:*) has no constructor and fails with a
+    # ConstructorError, which verify_resume_cfg_compat treats as fatal.
+    _Loader.add_constructor("tag:yaml.org,2002:python/tuple", _construct_python_tuple)
+    _Loader.add_constructor(
+        "tag:yaml.org,2002:python/object/apply:builtins.slice", _construct_python_slice
+    )
+    return _Loader
+
+
+def _normalize_value(value):
+    """Recursively normalize a config value to plain JSON-ish types.
+
+    Dumped YAML and live configs represent the same logical value differently
+    (tuple vs list, int vs float, dataclass instance vs dict), so comparisons
+    run on the normalized form.  Dict-valued fields (per-joint action
+    scale/clip) stay comparable as dicts instead of collapsing to None.
+    """
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, numbers.Number):
+        return float(value)
     if isinstance(value, (list, tuple)):
-        return [float(v) for v in value]
-    if isinstance(value, (int, float)):
-        return [float(value)]
-    return None
+        return [_normalize_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _normalize_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {k: _normalize_value(v) for k, v in sorted(vars(value).items(), key=lambda kv: kv[0])}
+    return str(value)
+
+
+def _func_label(func):
+    """Canonical ``module:qualname`` label for a dumped or live obs func."""
+    if func is None:
+        return None
+    if callable(func):
+        return f"{getattr(func, '__module__', '')}:{getattr(func, '__qualname__', '')}"
+    return str(func)
+
+
+def _modifier_labels(modifiers):
+    """``(func label, params)`` per modifier, for both dumped dicts and live cfgs."""
+    if not modifiers:
+        return None
+    labels = []
+    for m in modifiers:
+        if isinstance(m, dict):
+            labels.append((_func_label(m.get("func")), _normalize_value(m.get("params"))))
+        else:
+            labels.append(
+                (_func_label(getattr(m, "func", None)), _normalize_value(getattr(m, "params", None)))
+            )
+    return labels
+
+
+def _term_field_value(group, term_name, field):
+    """Read one obs-term field from a dumped group dict or a live ObsGroup.
+
+    Returns None when the field is absent (indistinguishable from an explicit
+    null for comparison purposes).
+    """
+    if isinstance(group, dict):
+        term = group.get(term_name)
+        return term.get(field) if isinstance(term, dict) else None
+    term = getattr(group, term_name, None)
+    return getattr(term, field, None)
+
+
+def _compare_obs_term_fields(old_group, cur_group, group_name, term, issues) -> None:
+    """Compare the interface-relevant fields of one obs term (see _OBS_TERM_FIELDS)."""
+    for field in _OBS_TERM_FIELDS:
+        if field == "func":
+            old_val = _func_label(_term_field_value(old_group, term, field))
+            cur_val = _func_label(_term_field_value(cur_group, term, field))
+        elif field == "modifiers":
+            old_val = _modifier_labels(_term_field_value(old_group, term, field))
+            cur_val = _modifier_labels(_term_field_value(cur_group, term, field))
+        else:
+            old_val = _term_field_value(old_group, term, field)
+            cur_val = _term_field_value(cur_group, term, field)
+        if _normalize_value(old_val) != _normalize_value(cur_val):
+            issues.append(
+                f"observation {group_name!r}/{term!r} field {field!r} changed: "
+                f"checkpoint {_normalize_value(old_val)!r}, current {_normalize_value(cur_val)!r}"
+            )
+
+
+def _resolved_action_joints(robot_joints, term):
+    """Resolve an action term's ``_joint_ids`` to joint names, or None.
+
+    None is returned for terms that do not bind to joints (or whose ids are
+    unavailable); anything else is mapped back to names through the
+    articulation's parsed joint order.
+    """
+    ids = getattr(term, "_joint_ids", None)
+    if ids is None:
+        return None
+    if isinstance(ids, slice):
+        return list(robot_joints[ids])
+    if not isinstance(ids, (list, tuple)):
+        ids = ids.tolist()
+    return [robot_joints[int(i)] for i in ids]
+
+
+def build_resolved_interface(env):
+    """Extract the *resolved* action/observation interface from a live env.
+
+    Config-level checks cannot see through ``joint_names=[".*"]`` regexes or
+    per-term observation dimensions, so this captures what the env actually
+    resolved: robot joint names/order, the joint names behind each action
+    term, and each obs term's func/dim/history per group.  Returns None (and
+    the caller falls back to config-level checks) for anything that is not a
+    ManagerBasedRLEnv or where extraction fails.
+    """
+    from isaaclab.envs import ManagerBasedRLEnv
+
+    if not isinstance(env, ManagerBasedRLEnv):
+        return None
+    try:
+        robot = env.scene["robot"]
+        robot_joints = list(robot.data.joint_names)
+
+        actions = {}
+        for name in env.action_manager.active_terms:
+            actions[name] = _resolved_action_joints(robot_joints, env.action_manager._terms[name])
+
+        observations = {}
+        for group in env.observation_manager.active_terms:
+            observations[group] = {
+                term_name: {
+                    "func": _func_label(term_cfg.func),
+                    "func_dim": int(term_cfg.func(env, **term_cfg.params).shape[-1]),
+                    "history_length": int(term_cfg.history_length or 0),
+                }
+                for term_name, term_cfg in zip(
+                    env.observation_manager.active_terms[group],
+                    env.observation_manager._group_obs_term_cfgs[group],
+                )
+            }
+        return {"robot_joints": robot_joints, "actions": actions, "observations": observations}
+    except Exception:
+        return None
+
+
+def dump_resolved_interface(env, params_dir) -> None:
+    """Persist the live-resolved interface to ``params/interface.json``.
+
+    Called by the train entrypoint (rank 0 only) right after the env is
+    initialized, so resume checks can compare against the interface the
+    weights were actually trained on.  Falls back to config-level checking
+    with a warning when extraction fails.
+    """
+    data = build_resolved_interface(env)
+    if data is None:
+        print(
+            "[WARN] Could not extract the resolved action/observation interface; "
+            "resume checks will fall back to config-level comparison only."
+        )
+        return
+    os.makedirs(params_dir, exist_ok=True)
+    with open(os.path.join(params_dir, "interface.json"), "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def _verify_resolved_interface(env, params_dir, issues) -> None:
+    """Compare the live resolved interface against the checkpoint's interface.json.
+
+    Only runs when the checkpoint has an ``interface.json``; older checkpoints
+    keep config-level checks only.
+    """
+    interface_path = os.path.join(params_dir, "interface.json")
+    if not os.path.isfile(interface_path):
+        return
+    try:
+        with open(interface_path) as f:
+            old_iface = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        issues.append(f"could not read resolved interface {interface_path}: {e}")
+        return
+    cur_iface = build_resolved_interface(env)
+    if cur_iface is None:
+        issues.append(
+            "checkpoint has a resolved interface.json but the live interface "
+            "could not be extracted; cannot verify resolved joints/observations"
+        )
+        return
+
+    old_joints = old_iface.get("robot_joints")
+    cur_joints = cur_iface.get("robot_joints")
+    if _normalize_value(old_joints) != _normalize_value(cur_joints):
+        issues.append(
+            f"resolved robot joint names/order changed: checkpoint {old_joints!r}, current {cur_joints!r}"
+        )
+
+    old_actions = old_iface.get("actions") or {}
+    cur_actions = cur_iface.get("actions") or {}
+    if set(old_actions) != set(cur_actions):
+        issues.append(
+            f"action terms changed: checkpoint {sorted(old_actions)!r}, current {sorted(cur_actions)!r}"
+        )
+    else:
+        for name in old_actions:
+            if _normalize_value(old_actions[name]) != _normalize_value(cur_actions[name]):
+                issues.append(
+                    f"action term {name!r} resolved joint names/order changed: "
+                    f"checkpoint {old_actions[name]!r}, current {cur_actions[name]!r}"
+                )
+
+    old_obs = old_iface.get("observations") or {}
+    cur_obs = cur_iface.get("observations") or {}
+    for group in dict.fromkeys(list(old_obs) + list(cur_obs)):
+        old_terms = old_obs.get(group) or {}
+        cur_terms = cur_obs.get(group) or {}
+        if set(old_terms) != set(cur_terms):
+            issues.append(
+                f"observation group {group!r} terms changed: "
+                f"checkpoint {sorted(old_terms)!r}, current {sorted(cur_terms)!r}"
+            )
+            continue
+        for term in old_terms:
+            if _normalize_value(old_terms[term]) != _normalize_value(cur_terms[term]):
+                issues.append(
+                    f"observation group {group!r} term {term!r} interface changed: "
+                    f"checkpoint {old_terms[term]!r}, current {cur_terms[term]!r}"
+                )
 
 
 def _infer_backend(physics_cfg) -> str | None:
