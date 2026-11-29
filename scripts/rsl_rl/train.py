@@ -94,6 +94,7 @@ import gymnasium as gym
 import inspect
 import os
 import shutil
+import traceback
 import torch
 from datetime import datetime
 
@@ -141,10 +142,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # note: certain randomizations occur in the environment initialization so we set the seed here
     env_cfg.seed = agent_cfg.seed
 
+    # rank of this process (RANK is only set in distributed runs; defaults to 0)
+    rank = int(os.getenv("RANK", "0"))
+
     # multi-gpu training configuration
     if args_cli.distributed:
         # set seed to have diversity in different threads
-        rank = int(os.getenv("RANK", "0"))
         seed = agent_cfg.seed + rank
         env_cfg.seed = seed
         agent_cfg.seed = seed
@@ -180,49 +183,61 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
 
-    # save resume path before creating a new log_dir
-    if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
-        resume_path = cli_args.resolve_checkpoint_path(log_root_path, agent_cfg.load_checkpoint, agent_cfg.load_run)
-
-    # wrap around environment for rsl-rl
-    env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-
-    # Sanitize the agent cfg for the installed rsl-rl: drops the legacy model
-    # fields that dataclass defaults leave behind, which the model constructors
-    # of rsl-rl 5.5.1 do not accept.
-    agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed_version)
-
-    # create runner from rsl-rl
-    runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
-    # write git state to logs
-    runner.add_git_repo_to_log(__file__)
-    # load the checkpoint
-    if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
-        print(f"[INFO]: Loading model checkpoint from: {resume_path}")
-        # load previously trained model
-        runner.load(resume_path)
-
-    # dump the configuration into log-directory
-    dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
-    dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
-    # Delayed import: unitree_rl_lab.utils.export_deploy_cfg transitively pulls in
-    # site-packages `pxr` modules, which must not be imported before the Kit app
-    # starts (its extensions load their own matching pxr shared libraries).
-    from unitree_rl_lab.utils.export_deploy_cfg import export_deploy_cfg
-
-    export_deploy_cfg(env.unwrapped, log_dir)
-    # copy the environment configuration file to the log directory
-    shutil.copy(
-        inspect.getfile(env_cfg.__class__),
-        os.path.join(log_dir, "params", os.path.basename(inspect.getfile(env_cfg.__class__))),
-    )
-
-    # run training
     try:
+        # save resume path before creating a new log_dir
+        if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
+            resume_path = cli_args.resolve_checkpoint_path(
+                log_root_path, agent_cfg.load_checkpoint, agent_cfg.load_run
+            )
+
+        # wrap around environment for rsl-rl
+        env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+
+        # Sanitize the agent cfg for the installed rsl-rl: drops the legacy model
+        # fields that dataclass defaults leave behind, which the model constructors
+        # of rsl-rl 5.5.1 do not accept.
+        agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed_version)
+
+        # create runner from rsl-rl
+        runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+        # write git state to logs
+        runner.add_git_repo_to_log(__file__)
+        # load the checkpoint
+        if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
+            print(f"[INFO]: Loading model checkpoint from: {resume_path}")
+            # load previously trained model
+            runner.load(resume_path)
+
+        if rank == 0:
+            # Only rank 0 owns the shared files in the log directory; in
+            # distributed runs the ranks can land in the same directory and
+            # would race on these writes.
+            # dump the configuration into log-directory
+            dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
+            dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+            # Delayed import: unitree_rl_lab.utils.export_deploy_cfg transitively pulls in
+            # site-packages `pxr` modules, which must not be imported before the Kit app
+            # starts (its extensions load their own matching pxr shared libraries).
+            from unitree_rl_lab.utils.export_deploy_cfg import export_deploy_cfg
+
+            # The deploy config export reads manager internals and is optional
+            # for training; a failure here must not abort the run.
+            try:
+                export_deploy_cfg(env.unwrapped, log_dir)
+            except Exception:
+                print("[WARN] Deploy config export failed; continuing training:\n" + traceback.format_exc())
+            # copy the environment configuration file to the log directory
+            shutil.copy(
+                inspect.getfile(env_cfg.__class__),
+                os.path.join(log_dir, "params", os.path.basename(inspect.getfile(env_cfg.__class__))),
+            )
+
+        # run training
         runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
     finally:
-        # Always release the environment, even on KeyboardInterrupt or a
-        # training crash; the launcher context handles runtime teardown.
+        # Always release the environment, even if wrapper setup, checkpoint
+        # loading, or training itself fails; the launcher context handles
+        # runtime teardown.
         env.close()
 
 

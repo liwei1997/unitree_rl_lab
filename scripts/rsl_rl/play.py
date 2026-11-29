@@ -68,6 +68,7 @@ sys.argv = [sys.argv[0]] + hydra_args
 import importlib.metadata as metadata
 import os
 import time
+import traceback
 
 import gymnasium as gym
 import torch
@@ -169,60 +170,66 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
 
-    # wrap around environment for rsl-rl
-    env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-
-    print(f"[INFO]: Loading model checkpoint from: {resume_path}")
-    # load previously trained model
-    if not hasattr(agent_cfg, "class_name") or agent_cfg.class_name == "OnPolicyRunner":
-        runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    elif agent_cfg.class_name == "DistillationRunner":
-        from rsl_rl.runners import DistillationRunner
-
-        runner = DistillationRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    else:
-        raise ValueError(f"Unsupported runner class: {agent_cfg.class_name}")
-    runner.load(resume_path)
-
-    # obtain the trained policy for inference
-    policy = runner.get_inference_policy(device=env.unwrapped.device)
-
-    # Optionally export the trained policy to JIT and ONNX formats.  Export is
-    # opt-in so that plain playback works on read-only checkpoint dirs and an
-    # export failure never blocks observation.
-    if args_cli.export:
-        export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
-        runner.export_policy_to_jit(path=export_model_dir, filename="policy.pt")
-        runner.export_policy_to_onnx(path=export_model_dir, filename="policy.onnx")
-
-    dt = env.unwrapped.step_dt
-
-    # reset environment
-    obs = env.get_observations()
-    timestep = 0
-    # simulate environment.  Isaac Lab 3.0 exposes the visualizer lifecycle on
-    # the simulation context: with a visualizer open, is_running() goes False
-    # once the last window is closed; without one it stays True until Ctrl+C
-    # (or the video clip completes).
     try:
-        while env.unwrapped.sim.is_running():
-            start_time = time.time()
-            with torch.inference_mode():
-                actions = policy(obs)
-                obs, _, dones, _ = env.step(actions)
-                policy.reset(dones)
-            if args_cli.video:
-                timestep += 1
-                if timestep == args_cli.video_length:
-                    break
+        # wrap around environment for rsl-rl
+        env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
 
-            sleep_time = dt - (time.time() - start_time)
-            if args_cli.real_time and sleep_time > 0:
-                time.sleep(sleep_time)
-    except KeyboardInterrupt:
-        pass
+        print(f"[INFO]: Loading model checkpoint from: {resume_path}")
+        # load previously trained model
+        if not hasattr(agent_cfg, "class_name") or agent_cfg.class_name == "OnPolicyRunner":
+            runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
+        elif agent_cfg.class_name == "DistillationRunner":
+            from rsl_rl.runners import DistillationRunner
+
+            runner = DistillationRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
+        else:
+            raise ValueError(f"Unsupported runner class: {agent_cfg.class_name}")
+        runner.load(resume_path)
+
+        # obtain the trained policy for inference
+        policy = runner.get_inference_policy(device=env.unwrapped.device)
+
+        # Optionally export the trained policy to JIT and ONNX formats.  Export
+        # is opt-in so that plain playback works on read-only checkpoint dirs,
+        # and an export failure never blocks observation.
+        if args_cli.export:
+            export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
+            try:
+                runner.export_policy_to_jit(path=export_model_dir, filename="policy.pt")
+                runner.export_policy_to_onnx(path=export_model_dir, filename="policy.onnx")
+            except Exception:
+                print("[WARN] Policy export failed; continuing playback:\n" + traceback.format_exc())
+
+        dt = env.unwrapped.step_dt
+
+        # reset environment
+        obs = env.get_observations()
+        timestep = 0
+        # simulate environment.  Isaac Lab 3.0 exposes the visualizer lifecycle
+        # on the simulation context: with a visualizer open, is_running() goes
+        # False once the last window is closed; without one it stays True until
+        # Ctrl+C (or the video clip completes).
+        try:
+            while env.unwrapped.sim.is_running():
+                start_time = time.time()
+                with torch.inference_mode():
+                    actions = policy(obs)
+                    obs, _, dones, _ = env.step(actions)
+                    policy.reset(dones)
+                if args_cli.video:
+                    timestep += 1
+                    if timestep == args_cli.video_length:
+                        break
+
+                sleep_time = dt - (time.time() - start_time)
+                if args_cli.real_time and sleep_time > 0:
+                    time.sleep(sleep_time)
+        except KeyboardInterrupt:
+            pass
     finally:
-        # Always release the environment, even on Ctrl+C or a runtime error.
+        # Always release the environment, even if checkpoint loading, export,
+        # Ctrl+C, or a runtime error interrupts playback; the launcher context
+        # handles runtime teardown.
         env.close()
 
 
