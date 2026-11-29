@@ -61,6 +61,22 @@ add_launcher_args(parser)
 argcomplete.autocomplete(parser)
 args_cli, hydra_args = parser.parse_known_args()
 
+# In distributed runs every rank must agree on the run folder before any
+# process touches the filesystem.  A per-process timestamp can drift across
+# ranks that start a second apart, so require the shared --run_timestamp
+# instead of silently producing per-rank log directories.
+if args_cli.distributed and not args_cli.run_timestamp:
+    parser.error(
+        "--distributed requires --run_timestamp: pass the same value on every "
+        "rank so all ranks share one log directory."
+    )
+if args_cli.distributed and (args_cli.seed is None or args_cli.seed == -1):
+    print(
+        "[WARN] Distributed run without a fixed --seed: each rank samples its own "
+        "base seed (base + rank), so the run is not reproducible. Pass --seed for "
+        "reproducible multi-GPU training."
+    )
+
 # clear out sys.argv for Hydra
 sys.argv = [sys.argv[0]] + hydra_args
 
@@ -221,7 +237,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             # with has changed (obs/action order, scales, backend, ...);
             # verify against the run's dumped params before loading.
             if agent_cfg.resume:
-                cli_args.verify_resume_cfg_compat(resume_path, env_cfg, agent_cfg)
+                cli_args.verify_resume_cfg_compat(resume_path, env_cfg, agent_cfg, env.unwrapped)
             # load previously trained model
             runner.load(resume_path)
 
@@ -232,6 +248,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             # dump the configuration into log-directory
             dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
             dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+            # Also persist the *resolved* interface (actual joint order, per-term
+            # observation dims) so resume checks can compare against the
+            # interface the weights were trained on, not just the config text.
+            cli_args.dump_resolved_interface(env.unwrapped, os.path.join(log_dir, "params"))
             # Delayed import: unitree_rl_lab.utils.export_deploy_cfg transitively pulls in
             # site-packages `pxr` modules, which must not be imported before the Kit app
             # starts (its extensions load their own matching pxr shared libraries).

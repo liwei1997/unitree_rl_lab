@@ -163,6 +163,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
 
+    export_failed = False
     try:
         # wrap around environment for rsl-rl
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
@@ -171,7 +172,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         # The policy may load fine while the interface it was trained with has
         # changed (obs/action order, scales, backend, ...); verify against the
         # run's dumped params before running inference.
-        cli_args.verify_resume_cfg_compat(resume_path, env_cfg, agent_cfg)
+        cli_args.verify_resume_cfg_compat(resume_path, env_cfg, agent_cfg, env.unwrapped)
         # load previously trained model
         if not hasattr(agent_cfg, "class_name") or agent_cfg.class_name == "OnPolicyRunner":
             runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
@@ -188,14 +189,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
         # Optionally export the trained policy to JIT and ONNX formats.  Export
         # is opt-in so that plain playback works on read-only checkpoint dirs,
-        # and an export failure never blocks observation.
+        # and an export failure never blocks observation; a failed explicit
+        # --export is only surfaced through the process exit code (see below).
         if args_cli.export:
             export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
+            # Keep the two formats independent: one failing must not skip the other.
             try:
                 runner.export_policy_to_jit(path=export_model_dir, filename="policy.pt")
+            except Exception:
+                export_failed = True
+                print("[WARN] TorchScript export failed; continuing playback:\n" + traceback.format_exc())
+            try:
                 runner.export_policy_to_onnx(path=export_model_dir, filename="policy.onnx")
             except Exception:
-                print("[WARN] Policy export failed; continuing playback:\n" + traceback.format_exc())
+                export_failed = True
+                print("[WARN] ONNX export failed; continuing playback:\n" + traceback.format_exc())
 
         dt = env.unwrapped.step_dt
 
@@ -228,6 +236,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         # Ctrl+C, or a runtime error interrupts playback; the launcher context
         # handles runtime teardown.
         env.close()
+
+    # Plain playback stays exit 0, but an explicit --export request that did
+    # not fully succeed must be visible to automation via the exit code.
+    if args_cli.export and export_failed:
+        print("[ERROR] One or more policy exports failed; see warnings above.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
