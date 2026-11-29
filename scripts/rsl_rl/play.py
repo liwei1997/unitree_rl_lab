@@ -46,13 +46,6 @@ parser.add_argument(
     default=False,
     help="Export the loaded policy to TorchScript and ONNX in <run_dir>/exported (off by default).",
 )
-parser.add_argument(
-    "--physics",
-    type=str,
-    choices=["physx", "isaacsim_physx", "newton_mjwarp", "newton_vbd", "ovphysx"],
-    default=None,
-    help="Physics backend override. Default: use the preset defined in the environment config (physx).",
-)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append Isaac Lab 3.0 launcher cli args
@@ -175,6 +168,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
 
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
+        # The policy may load fine while the interface it was trained with has
+        # changed (obs/action order, scales, backend, ...); verify against the
+        # run's dumped params before running inference.
+        cli_args.verify_resume_cfg_compat(resume_path, env_cfg, agent_cfg)
         # load previously trained model
         if not hasattr(agent_cfg, "class_name") or agent_cfg.class_name == "OnPolicyRunner":
             runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)

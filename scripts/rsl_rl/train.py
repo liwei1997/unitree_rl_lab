@@ -48,11 +48,11 @@ parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
 parser.add_argument(
-    "--physics",
+    "--run_timestamp",
     type=str,
-    choices=["physx", "isaacsim_physx", "newton_mjwarp", "newton_vbd", "ovphysx"],
     default=None,
-    help="Physics backend override. Default: use the preset defined in the environment config (physx).",
+    help="Timestamp naming the run folder. Pass the same value on every rank of a "
+    "distributed launch so all ranks share one log directory (train_multigpu-style).",
 )
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
@@ -133,6 +133,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg.max_iterations
     )
 
+    # Fail fast on the classic misfire: --checkpoint was given but --resume was
+    # not, which would silently train from scratch instead of resuming.
+    if args_cli.checkpoint is not None and not agent_cfg.resume and agent_cfg.algorithm.class_name != "Distillation":
+        parser.error(
+            f"--checkpoint {args_cli.checkpoint!r} was given without --resume; the checkpoint "
+            "would be ignored and training would start from scratch. "
+            "Add --resume to continue training (use play.py to evaluate a checkpoint)."
+        )
+
     # Keep the PPO networks and rollout storage on the same device the
     # launcher assigned to the simulation (--device), not only for distributed
     # runs: otherwise `--device cuda:N` would leave the policy on cuda:0.
@@ -157,7 +166,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     log_root_path = os.path.abspath(log_root_path)
     print(f"[INFO] Logging experiment in directory: {log_root_path}")
     # specify directory for logging runs: {time-stamp}_{run_name}
-    log_dir = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    # In distributed runs every rank must derive the same folder; --run_timestamp
+    # carries one shared launch timestamp (the official 3.0 multigpu entrypoints
+    # pass it the same way), falling back to a per-process timestamp otherwise.
+    log_dir = args_cli.run_timestamp or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     # This way, the Ray Tune workflow can extract experiment name.
     print(f"Exact experiment name requested from command line: {log_dir}")
     if agent_cfg.run_name:
@@ -205,6 +217,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         # load the checkpoint
         if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
             print(f"[INFO]: Loading model checkpoint from: {resume_path}")
+            # The weights may load fine while the interface they were trained
+            # with has changed (obs/action order, scales, backend, ...);
+            # verify against the run's dumped params before loading.
+            if agent_cfg.resume:
+                cli_args.verify_resume_cfg_compat(resume_path, env_cfg, agent_cfg)
             # load previously trained model
             runner.load(resume_path)
 
