@@ -73,17 +73,23 @@ import importlib.metadata as metadata
 
 from packaging import version
 
-# Isaac Lab 3.0 officially supports rsl-rl-lib==5.5.1.
-RSL_RL_VERSION = "5.5.1"
-if version.parse(metadata.version("rsl-rl-lib")) < version.parse(RSL_RL_VERSION):
+# This repository's runners, configs and checkpoint layout are validated
+# against rsl-rl-lib 5.5.1 (the version Isaac Lab 3.0 ships).
+# Floor: 5.5.1.  Ceiling: 6.x is not validated yet (runner/config/checkpoint
+# APIs may change) and is rejected until a 6.x run has been verified.
+RSL_RL_MIN_VERSION = "5.5.1"
+RSL_RL_MAX_EXCLUSIVE = "6.0.0"
+installed_version = metadata.version("rsl-rl-lib")
+if not (
+    version.parse(RSL_RL_MIN_VERSION) <= version.parse(installed_version)
+    < version.parse(RSL_RL_MAX_EXCLUSIVE)
+):
     print(
-        f"Please install the correct version of RSL-RL.\nExisting version is:"
-        f" '{metadata.version('rsl-rl-lib')}' and required version is: '{RSL_RL_VERSION}'.\nTo install the"
-        f" correct version, run:\n\n\tuv pip install rsl-rl-lib=={RSL_RL_VERSION}\n"
+        f"Unsupported RSL-RL version: '{installed_version}'."
+        f" Supported range is ['{RSL_RL_MIN_VERSION}', '{RSL_RL_MAX_EXCLUSIVE}')."
+        f" To install the validated version, run:\n\n\tuv pip install rsl-rl-lib=={RSL_RL_MIN_VERSION}\n"
     )
     exit(1)
-
-installed_version = metadata.version("rsl-rl-lib")
 
 """Rest everything follows."""
 
@@ -132,13 +138,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg.max_iterations
     )
 
+    # Keep the PPO networks and rollout storage on the same device the
+    # launcher assigned to the simulation (--device), not only for distributed
+    # runs: otherwise `--device cuda:N` would leave the policy on cuda:0.
+    agent_cfg.device = env_cfg.sim.device
+
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here
     env_cfg.seed = agent_cfg.seed
 
     # multi-gpu training configuration
     if args_cli.distributed:
-        agent_cfg.device = env_cfg.sim.device
         # set seed to have diversity in different threads
         rank = int(os.getenv("RANK", "0"))
         seed = agent_cfg.seed + rank
@@ -188,21 +198,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # of rsl-rl 5.5.1 do not accept.
     agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed_version)
 
-    # RslRlVecEnvWrapper resets once in its constructor without passing a seed.
-    # Manager and Direct env construction consume random numbers in different
-    # orders, so that implicit reset can produce different initial rollout
-    # states for otherwise identical tasks.  Re-seed and reset the underlying
-    # env explicitly before the runner observes it.
-    if agent_cfg.seed is not None:
-        try:
-            env.env.reset(seed=agent_cfg.seed)
-        except TypeError:
-            env.env.reset()
-    # Environment construction/reset also consumes random numbers.  Reset the
-    # RL RNG immediately before creating the runner so policy initialization and
-    # action sampling start from the same state across workflows.
-    torch.manual_seed(agent_cfg.seed)
-
     # create runner from rsl-rl
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     # write git state to logs
@@ -229,10 +224,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
 
     # run training
-    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
-
-    # close the simulator
-    env.close()
+    try:
+        runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+    finally:
+        # Always release the environment, even on KeyboardInterrupt or a
+        # training crash; the launcher context handles runtime teardown.
+        env.close()
 
 
 if __name__ == "__main__":

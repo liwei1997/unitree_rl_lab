@@ -41,6 +41,12 @@ parser.add_argument(
 )
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
 parser.add_argument(
+    "--export",
+    action="store_true",
+    default=False,
+    help="Export the loaded policy to TorchScript and ONNX in <run_dir>/exported (off by default).",
+)
+parser.add_argument(
     "--physics",
     type=str,
     choices=["physx", "isaacsim_physx", "newton_mjwarp", "newton_vbd", "ovphysx"],
@@ -68,17 +74,23 @@ import torch
 from packaging import version
 from rsl_rl.runners import OnPolicyRunner
 
-# Isaac Lab 3.0 officially supports rsl-rl-lib==5.5.1.
-RSL_RL_VERSION = "5.5.1"
-if version.parse(metadata.version("rsl-rl-lib")) < version.parse(RSL_RL_VERSION):
+# This repository's runners, configs and checkpoint layout are validated
+# against rsl-rl-lib 5.5.1 (the version Isaac Lab 3.0 ships).
+# Floor: 5.5.1.  Ceiling: 6.x is not validated yet (runner/config/checkpoint
+# APIs may change) and is rejected until a 6.x run has been verified.
+RSL_RL_MIN_VERSION = "5.5.1"
+RSL_RL_MAX_EXCLUSIVE = "6.0.0"
+installed_version = metadata.version("rsl-rl-lib")
+if not (
+    version.parse(RSL_RL_MIN_VERSION) <= version.parse(installed_version)
+    < version.parse(RSL_RL_MAX_EXCLUSIVE)
+):
     print(
-        f"Please install the correct version of RSL-RL.\nExisting version is:"
-        f" '{metadata.version('rsl-rl-lib')}' and required version is: '{RSL_RL_VERSION}'.\nTo install the"
-        f" correct version, run:\n\n\tuv pip install rsl-rl-lib=={RSL_RL_VERSION}\n"
+        f"Unsupported RSL-RL version: '{installed_version}'."
+        f" Supported range is ['{RSL_RL_MIN_VERSION}', '{RSL_RL_MAX_EXCLUSIVE}')."
+        f" To install the validated version, run:\n\n\tuv pip install rsl-rl-lib=={RSL_RL_MIN_VERSION}\n"
     )
     exit(1)
-
-installed_version = metadata.version("rsl-rl-lib")
 
 import isaaclab_tasks  # noqa: F401
 from isaaclab.envs import DirectMARLEnv, DirectMARLEnvCfg, DirectRLEnvCfg, ManagerBasedRLEnvCfg, multi_agent_to_single_agent
@@ -114,6 +126,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # fields that dataclass defaults leave behind, which the model constructors
     # of rsl-rl 5.5.1 do not accept.
     agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed_version)
+
+    # Keep the inference policy on the device the launcher assigned to the
+    # simulation (--device), mirroring train.py.
+    agent_cfg.device = env_cfg.sim.device
+
+    # Match train.py: pass the CLI seed to the environment so play starts from
+    # a reproducible state for a given --seed.
+    env_cfg.seed = agent_cfg.seed
 
     # specify directory for logging experiments
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)
@@ -168,19 +188,25 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # obtain the trained policy for inference
     policy = runner.get_inference_policy(device=env.unwrapped.device)
 
-    # export the trained policy to JIT and ONNX formats
-    export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
-    runner.export_policy_to_jit(path=export_model_dir, filename="policy.pt")
-    runner.export_policy_to_onnx(path=export_model_dir, filename="policy.onnx")
+    # Optionally export the trained policy to JIT and ONNX formats.  Export is
+    # opt-in so that plain playback works on read-only checkpoint dirs and an
+    # export failure never blocks observation.
+    if args_cli.export:
+        export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
+        runner.export_policy_to_jit(path=export_model_dir, filename="policy.pt")
+        runner.export_policy_to_onnx(path=export_model_dir, filename="policy.onnx")
 
     dt = env.unwrapped.step_dt
 
     # reset environment
     obs = env.get_observations()
     timestep = 0
-    # simulate environment
+    # simulate environment.  Isaac Lab 3.0 exposes the visualizer lifecycle on
+    # the simulation context: with a visualizer open, is_running() goes False
+    # once the last window is closed; without one it stays True until Ctrl+C
+    # (or the video clip completes).
     try:
-        while True:
+        while env.unwrapped.sim.is_running():
             start_time = time.time()
             with torch.inference_mode():
                 actions = policy(obs)
@@ -194,10 +220,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             sleep_time = dt - (time.time() - start_time)
             if args_cli.real_time and sleep_time > 0:
                 time.sleep(sleep_time)
-
-        env.close()
     except KeyboardInterrupt:
         pass
+    finally:
+        # Always release the environment, even on Ctrl+C or a runtime error.
+        env.close()
 
 
 if __name__ == "__main__":
