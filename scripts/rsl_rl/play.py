@@ -96,21 +96,6 @@ from isaaclab_tasks.utils.hydra import resolve_task_config
 import unitree_rl_lab.tasks  # noqa: F401
 
 
-def _video_sources_use_kit_visualizer(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg) -> bool:
-    """Return True if any declared video recorder captures from the Kit visualizer."""
-    for cfg in getattr(env_cfg, "video_recorders", None) or []:
-        source = str(getattr(cfg, "source", "") or "")
-        if not source.startswith("visualizer"):
-            continue
-        parts = source.split(":")
-        viz_type = parts[1] if len(parts) > 1 else ""
-        # A bare "visualizer" auto-picks the first available visualizer; the pre-launch
-        # video setup injects a headless Kit visualizer for exactly that case.
-        if viz_type in ("", "kit"):
-            return True
-    return False
-
-
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Play with RSL-RL agent.
 
@@ -153,7 +138,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # the default Kit experience does not pre-load that extension. Only enable it when a
     # recorder actually captures from the Kit visualizer; other visualizers and sensor
     # sources do not need it.
-    if _video_sources_use_kit_visualizer(env_cfg):
+    if cli_args.video_sources_use_kit_visualizer(env_cfg):
         from isaaclab.sim.utils import enable_extension
 
         enable_extension("omni.replicator.core")

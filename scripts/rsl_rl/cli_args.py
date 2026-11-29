@@ -10,6 +10,7 @@ import random
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from isaaclab.envs import DirectMARLEnvCfg, DirectRLEnvCfg, ManagerBasedRLEnvCfg
     from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg
 
 
@@ -37,6 +38,26 @@ def add_rsl_rl_args(parser: argparse.ArgumentParser):
     arg_group.add_argument(
         "--log_project_name", type=str, default=None, help="Name of the logging project when using wandb or neptune."
     )
+
+
+def video_sources_use_kit_visualizer(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg) -> bool:
+    """Return True if any declared video recorder captures from the Kit visualizer.
+
+    Shared by the train and play entrypoints so both enable ``omni.replicator.core``
+    under the same condition. Call it after ``apply_video_recording`` so the default
+    recorder that call may add is taken into account.
+    """
+    for cfg in getattr(env_cfg, "video_recorders", None) or []:
+        source = str(getattr(cfg, "source", "") or "")
+        if not source.startswith("visualizer"):
+            continue
+        parts = source.split(":")
+        viz_type = parts[1] if len(parts) > 1 else ""
+        # A bare "visualizer" auto-picks the first available visualizer; the pre-launch
+        # video setup injects a headless Kit visualizer for exactly that case.
+        if viz_type in ("", "kit"):
+            return True
+    return False
 
 
 def parse_rsl_rl_cfg(task_name: str, args_cli: argparse.Namespace) -> RslRlOnPolicyRunnerCfg:

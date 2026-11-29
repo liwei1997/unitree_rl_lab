@@ -125,13 +125,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     resolved ``env_cfg.sim.device`` (including ``--device`` / ``--distributed``).
     """
 
-    # Video recording: the Kit visualizer lazily imports ``omni.replicator.core`` on the
-    # first RGB capture, but the default Kit experience does not pre-load that extension.
-    # Enable it right after launch and before the first env.step.
-    if getattr(args_cli, "video", False):
-        from isaaclab.sim.utils import enable_extension
-
-        enable_extension("omni.replicator.core")
     # override configurations with non-hydra CLI arguments
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
@@ -166,6 +159,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # Isaac Lab 3.0 video recording: VideoRecorderCfg on the env config, wired after launch.
     apply_video_recording(env_cfg, log_dir, args_cli)
+
+    # The Kit visualizer lazily imports ``omni.replicator.core`` on the first RGB capture, but
+    # the default Kit experience does not pre-load that extension. Only enable it when a
+    # recorder actually captures from the Kit visualizer; other visualizers and sensor
+    # sources do not need it.
+    if cli_args.video_sources_use_kit_visualizer(env_cfg):
+        from isaaclab.sim.utils import enable_extension
+
+        enable_extension("omni.replicator.core")
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg)
