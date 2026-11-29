@@ -2,23 +2,10 @@ import numpy as np
 import os
 import yaml
 
-import warp as wp
-
 from isaaclab.assets import Articulation
 from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.utils import class_to_dict
 from isaaclab.utils.string import resolve_matching_names
-
-
-def format_value(x):
-    if isinstance(x, float):
-        return float(f"{x:.3g}")
-    elif isinstance(x, list):
-        return [format_value(i) for i in x]
-    elif isinstance(x, dict):
-        return {k: format_value(v) for k, v in x.items()}
-    else:
-        return x
 
 
 def _write_deploy_yaml(cfg: dict, log_dir: str):
@@ -27,7 +14,6 @@ def _write_deploy_yaml(cfg: dict, log_dir: str):
         os.makedirs(os.path.dirname(filename), exist_ok=True)
     if not isinstance(cfg, dict):
         cfg = class_to_dict(cfg)
-    cfg = format_value(cfg)
     with open(filename, "w") as f:
         yaml.dump(cfg, f, default_flow_style=None, sort_keys=False)
 
@@ -41,12 +27,12 @@ def _collect_common_cfg(env):
     cfg["joint_ids_map"] = joint_ids_map
     cfg["step_dt"] = env.cfg.sim.dt * env.cfg.decimation
     stiffness = np.zeros(len(joint_sdk_names))
-    stiffness[joint_ids_map] = wp.to_torch(asset.data.default_joint_stiffness)[0].detach().cpu().numpy().tolist()
+    stiffness[joint_ids_map] = asset.data.default_joint_stiffness.torch[0].detach().cpu().numpy().tolist()
     cfg["stiffness"] = stiffness.tolist()
     damping = np.zeros(len(joint_sdk_names))
-    damping[joint_ids_map] = wp.to_torch(asset.data.default_joint_damping)[0].detach().cpu().numpy().tolist()
+    damping[joint_ids_map] = asset.data.default_joint_damping.torch[0].detach().cpu().numpy().tolist()
     cfg["damping"] = damping.tolist()
-    cfg["default_joint_pos"] = wp.to_torch(asset.data.default_joint_pos)[0].detach().cpu().numpy().tolist()
+    cfg["default_joint_pos"] = asset.data.default_joint_pos.torch[0].detach().cpu().numpy().tolist()
     return cfg, asset
 
 
