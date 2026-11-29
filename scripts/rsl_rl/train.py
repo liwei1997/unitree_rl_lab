@@ -7,7 +7,6 @@
 
 """Launch Isaac Sim Simulator first."""
 
-import pathlib
 import sys
 
 # Warp captures ``enable_backward`` when a module is created, which happens at
@@ -19,10 +18,9 @@ wp.config.enable_backward = False
 
 import gymnasium as gym
 
-sys.path.insert(0, f"{pathlib.Path(__file__).parent.parent}")
-from list_envs import import_packages  # noqa: F401
-
-sys.path.pop(0)
+# Register Unitree tasks through the installed package path (the same single
+# entry point used by play and list_envs) before building the --task choices.
+import unitree_rl_lab.tasks  # noqa: F401
 
 tasks = []
 for task_spec in gym.registry.values():
@@ -115,8 +113,6 @@ from isaaclab_rl.entrypoints.common import apply_video_recording, pre_launch_vid
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import resolve_task_config
-
-import unitree_rl_lab.tasks  # noqa: F401
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
